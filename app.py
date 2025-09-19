@@ -12,35 +12,66 @@ st.caption(
 uploaded_mov = st.file_uploader("Upload Movimento Diário", type=["xlsx"], key="mov")
 uploaded_vendas = st.file_uploader("Upload Minhas Vendas", type=["xlsx"], key="vendas")
 
+def attach_vendedor_from_header_rows(df: pd.DataFrame) -> pd.DataFrame:
+    text_cols = [c for c in df.columns if df[c].dtype == "object"]
+    vend_col = None
+    for c in text_cols:
+        if df[c].astype(str).str.contains(r'^\s*Vendedor:\s*\d+\s*-\s*', na=False).any():
+            vend_col = c
+            break
+    if vend_col is None:
+        return df
+
+    serie = df[vend_col].astype(str)
+    mask_header = serie.str.contains(r'^\s*Vendedor:\s*\d+\s*-\s*', na=False)
+    extra = serie.where(mask_header).str.extract(r'^\s*Vendedor:\s*(\d+)\s*-\s*(.+)$')
+    df["vendedor_codigo"] = extra[0]
+    df["vendedor_nome"]   = extra[1]
+    df["vendedor_codigo"] = df["vendedor_codigo"].ffill()
+    df["vendedor_nome"]   = df["vendedor_nome"].ffill()
+    df = df[~mask_header].copy()
+    df["vendedor_codigo"] = pd.to_numeric(df["vendedor_codigo"], errors="coerce").astype("Int64")
+    df["vendedor_nome"] = df["vendedor_nome"].astype(str).str.strip()
+    return df
+
 if uploaded_mov and uploaded_vendas:
     try:
         df_mov = pd.read_excel(uploaded_mov, engine="openpyxl")
         df_vendas = pd.read_excel(uploaded_vendas, engine="openpyxl")
 
-        # Normalização básica
-        if "Vendedor" in df_mov.columns:
-            df_mov["vendedor_codigo"] = df_mov["Vendedor"].str.extract(r"(\d+)").astype(int)
-            df_mov["vendedor_nome"] = df_mov["Vendedor"].str.replace(r"^\d+\s*-\s*", "", regex=True).str.strip()
+        if not {"vendedor_codigo", "vendedor_nome"}.issubset(df_mov.columns):
+            if "Vendedor" in df_mov.columns:
+                df_mov["vendedor_codigo"] = pd.to_numeric(
+                    df_mov["Vendedor"].astype(str).str.extract(r"(\d+)")[0], errors="coerce"
+                ).astype("Int64")
+                df_mov["vendedor_nome"] = (
+                    df_mov["Vendedor"].astype(str)
+                    .str.replace(r"^\s*\d+\s*-\s*", "", regex=True)
+                    .str.strip()
+                )
+            else:
+                df_mov = attach_vendedor_from_header_rows(df_mov)
 
-        # Filtro de vendedores
+        if not {"vendedor_codigo", "vendedor_nome"}.issubset(df_mov.columns):
+            st.error("Não foi possível identificar os vendedores no Movimento Diário.")
+            st.stop()
+
+        df_mov = df_mov.dropna(subset=["vendedor_codigo"])
+
         vendedores_unicos = (
             df_mov[["vendedor_codigo", "vendedor_nome"]]
             .drop_duplicates()
             .sort_values("vendedor_nome", kind="stable")
         )
-        vendedores_opts = [
-            f"{int(cod)} - {nome}" for cod, nome in vendedores_unicos.to_numpy()
-        ]
+        vendedores_opts = [f"{int(cod)} - {nome}" for cod, nome in vendedores_unicos.to_numpy()]
         sel_vendedores_lbl = st.multiselect(
             "Filtrar vendedor(es)",
             options=vendedores_opts,
             default=vendedores_opts,
-            help="Por padrão, todos os vendedores estão selecionados."
         )
         sel_codigos = {int(lbl.split(" - ", 1)[0]) for lbl in sel_vendedores_lbl}
         df_mov_filtrado = df_mov[df_mov["vendedor_codigo"].isin(sel_codigos)]
 
-        # KPIs
         qtd_vendas = df_vendas.shape[0]
         qtd_mov = df_mov_filtrado.shape[0]
         ticket_vendas = df_vendas["valor"].mean() if "valor" in df_vendas else 0
